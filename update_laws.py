@@ -993,9 +993,22 @@ def save_results(out_dir: str, results: list, keep_missing: bool = False) -> int
                 os.remove(tmp)
             except Exception:
                 pass
+    finals_low = {x.lower(): x for x in finals}
     for f in old_files:
         if f in finals:
             continue        # либо перезаписан новой версией, либо остался старым при сбое
+        twin = finals_low.get(f.lower())
+        if twin:
+            # Тот же документ, у заголовка на форуме сменился только регистр букв («Дорожный кодекс» →
+            # «Дорожный Кодекс»; Майами, 30.11.2026). На Linux (сервер) это два файла — старый оставался вечным
+            # дублем: keep_missing его не убирал, а форум почти каждый раз придерживает. На Windows это ОДИН файл —
+            # удалить «старое» имя значит стереть только что записанный документ. Поэтому — только если разные.
+            try:
+                if not os.path.samefile(os.path.join(out_dir, f), os.path.join(out_dir, twin)):
+                    os.remove(os.path.join(out_dir, f))
+            except Exception:
+                pass
+            continue
         if keep_missing:
             continue        # неполная загрузка: недокачанное остаётся прошлой версией
         try:
