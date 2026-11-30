@@ -42,8 +42,13 @@ try:
     BOT_GAP = max(MIN_GAP, min(MAX_GAP, float(os.environ.get("OTUS_BOT_GAP") or 8.0)))
 except ValueError:
     BOT_GAP = 8.0
+# Бот: сколько разделов ведомств открывать за один запуск (самые нужные первыми), остальные — в следующий
+# раз. 0 — без предела. Программы у людей не касается (у них предела нет, как раньше).
+try:
+    BOT_MAX_SECTIONS = max(0, int(os.environ.get("OTUS_BOT_MAX_SECTIONS") or 5))
+except ValueError:
+    BOT_MAX_SECTIONS = 5
 SILENT_WAIT = 120            # форум перестал отвечать (таймауты) — столько ждём перед повтором
-DELAY = MIN_GAP              # оставлено для совместимости со старым кодом
 
 _last_req = [0.0]            # когда был прошлый запрос
 _gap = [MIN_GAP]             # текущий промежуток между запросами
@@ -139,7 +144,13 @@ def open_browser(p, headless: bool = False):
     if not headless and os.environ.get("OTUS_FORUM_LOGIN"):
         # Бот (вход сам, по логину из окружения): окно за пределами экрана — владелец его не
         # видит. Не headless: настоящее окно форум пропускает без лишних проверок.
-        kw["args"] = ["--window-position=-32000,-32000", "--window-size=1100,800"]
+        # Картинки не грузим: каждая (аватары в списках тем, смайлы, вложения) — ещё один запрос
+        # к форуму, а тексту законов они не нужны. 29.11.2026: за один штат браузер брал с форума
+        # ~37 картинок сверх ~22 страниц — и форум закрывал адрес сервера на 12 часов. Именно
+        # настройка Chromium, а не page.route: перехват запросов в Playwright отключает кэш
+        # браузера, и стили/скрипты качались бы заново на каждой странице.
+        kw["args"] = ["--window-position=-32000,-32000", "--window-size=1100,800",
+                      "--blink-settings=imagesEnabled=false"]
     errors = []
 
     def attempt(label, **extra):
@@ -472,24 +483,56 @@ def _save_sections(out_dir, state: dict):
         log(f"Порядок разделов уставов не сохранён ({e})")
 
 
+# Первая страница раздела, уже открытая в этом запуске (collect_subforums), — она же первая страница
+# списка тем: раньше каждый раздел законов открывался дважды (подразделы, потом темы), а первый — трижды
+# (ещё проверка входа). Каждый лишний заход приближает момент, когда форум закрывает адрес на 12 часов.
+# url раздела → (темы первой страницы, номера этих тем, адрес следующей страницы или None). Чистит run().
+_FIRST_PAGE: dict = {}
+
+
+def _at(page, url) -> bool:
+    """Вкладка уже стоит ровно на этой странице (не на «странице 2», не на главной) — грузить заново незачем."""
+    try:
+        want = urlsplit(url).path.rstrip("/")
+        return bool(want) and urlsplit(page.url).path.rstrip("/") == want and not is_blocked(page)
+    except Exception:
+        return False
+
+
+def _threads_on_page(page, section_url, seen: set) -> list:
+    """Темы на открытой странице списка (без повторов по номеру темы) + их даты в THREAD_TIME."""
+    found = []
+    for a in page.query_selector_all("div.structItem-title a"):
+        href = a.get_attribute("href") or ""
+        m = re.search(r"(/threads/[^/?#]*\.(\d+))", href)
+        if not m or m.group(2) in seen:
+            continue
+        seen.add(m.group(2))
+        found.append((urljoin(section_url, m.group(1) + "/"), a.inner_text().strip()))
+        _note_time(a, found[-1][0])
+    return found
+
+
+def _next_page(page, section_url):
+    nxt = page.query_selector("a.pageNav-jump--next")
+    href = nxt.get_attribute("href") if nxt else None
+    return urljoin(section_url, href) if href else None
+
+
 def collect_threads(page, section_url) -> list[tuple[str, str]]:
     found, seen = [], set()
     url = section_url
+    memo = _FIRST_PAGE.pop(section_url, None)
+    if memo is not None:              # первая страница уже прочитана — продолжаем со второй
+        first, ids, url = memo
+        found, seen = list(first), set(ids)
     while url:
         goto(page, url)
         if not reached(page, section_url):
             log(f"  пропускаю {section_url}: форум перекинул на другую страницу")
             break
-        for a in page.query_selector_all("div.structItem-title a"):
-            href = a.get_attribute("href") or ""
-            m = re.search(r"(/threads/[^/?#]*\.(\d+))", href)
-            if not m or m.group(2) in seen:
-                continue
-            seen.add(m.group(2))
-            found.append((urljoin(section_url, m.group(1) + "/"), a.inner_text().strip()))
-            _note_time(a, found[-1][0])
-        nxt = page.query_selector("a.pageNav-jump--next")
-        url = urljoin(section_url, nxt.get_attribute("href")) if nxt else None
+        found += _threads_on_page(page, section_url, seen)
+        url = _next_page(page, section_url)
     return found
 
 
@@ -501,8 +544,10 @@ SKIP_SECTION_RE = re.compile(
 
 
 def collect_subforums(page, section_url) -> list[str]:
-    """Подразделы («Кодексы», «Законы» и т.п.). Отменённые/архивные ветки пропускаем."""
-    goto(page, section_url)
+    """Подразделы («Кодексы», «Законы» и т.п.). Отменённые/архивные ветки пропускаем.
+    Заодно запоминает темы первой страницы (_FIRST_PAGE) — collect_threads второй раз её не грузит."""
+    if not _at(page, section_url):    # первый раздел уже открыт проверкой входа — не грузим заново
+        goto(page, section_url)
     if not reached(page, section_url):
         return []
     subs = []
@@ -514,6 +559,12 @@ def collect_subforums(page, section_url) -> list[str]:
             continue
         if href.rstrip("/") != section_url.rstrip("/") and href not in subs:
             subs.append(href)
+    try:
+        ids: set = set()
+        first = _threads_on_page(page, section_url, ids)
+        _FIRST_PAGE[section_url] = (first, ids, _next_page(page, section_url))
+    except Exception:
+        _FIRST_PAGE.pop(section_url, None)   # не прочиталось — collect_threads откроет страницу сам
     return subs
 
 
@@ -601,6 +652,14 @@ def _cut_off(e) -> bool:
                                 "ERR_TIMED_OUT", "ERR_NAME_NOT_RESOLVED"))
 
 
+def _bot_blocked(e) -> bool:
+    """Бот: форум перестал отвечать (таймаут) или оборвал соединение — это начало блока адреса: с 27.11.2026
+    после такого форум закрывает адрес сервера ровно на 12 часов, и каждая следующая попытка (пауза 120 с
+    и повтор, следующий раздел, следующая тема) — лишние запросы в закрытую дверь. Программа у людей
+    по-прежнему ждёт и повторяет: у них это бывает короткой придержкой."""
+    return bool(os.environ.get("OTUS_FORUM_LOGIN")) and ("timeout" in str(e).lower() or _cut_off(e))
+
+
 def _node_threads(link) -> int:
     """Сколько тем в разделе — число видно прямо на главной, рядом со ссылкой.
 
@@ -622,6 +681,62 @@ def _node_threads(link) -> int:
         }""")
     except Exception:
         return -1
+
+
+# Подпись раздела на главной форума: «темы/сообщения | время последнего сообщения | последняя тема».
+# Та же, что при прошлой удачной проверке, — в разделе ничего нового, список его тем не открываем
+# (29.11.2026: бот в каждом штате открывал все ~20 разделов ведомств, хотя менялись 1–2, и как раз на
+# них форум закрывал адрес сервера на 12 часов). Только у собственной ссылки-заголовка узла: у ссылок
+# на подразделы (subNodeLink) внутри узла счётчики и «последнее» — родителя. Нет данных — "" (открываем).
+NODE_SIG: dict = {}
+_JS_NODE_SIG = """el => {
+    const node = el.closest('.node');
+    if (!node) return '';
+    const mine = sel => Array.from(node.querySelectorAll(sel)).filter(x => x.closest('.node') === node);
+    if (mine('.node-title a')[0] !== el) return '';
+    const dds = mine('.node-stats dl dd').map(d => (d.textContent || '').replace(/\\s+/g, ''));
+    const t = mine('.node-extra time')[0];
+    const ts = t ? (t.getAttribute('data-timestamp') || t.getAttribute('datetime')
+                    || t.getAttribute('data-time') || '') : '';
+    const last = mine('.node-extra a[href*="/threads/"]')[0];
+    if (!dds.length || !ts) return '';
+    return dds.join('/') + '|' + ts + '|' + (last ? (last.getAttribute('href') || '') : '');
+}"""
+
+
+def _node_sig(link) -> str:
+    try:
+        s = link.evaluate(_JS_NODE_SIG)
+        return s.strip()[:300] if isinstance(s, str) else ""
+    except Exception:
+        return ""
+
+
+RECHECK_DAYS = 3      # раздел без изменений по подписи всё равно открываем раз в столько дней
+MAX_RECHECK = 3       # … но не больше стольких за запуск (самые давние первыми) — не набирать запросов разом
+
+
+def _same_section(url: str, prev, cache: dict):
+    """Раздел уставов не менялся с прошлой удачной проверки → (его темы как в прошлый раз, дней с той
+    проверки), иначе None. Не менялся: подпись на главной та же, что записана тогда, и у каждой его темы
+    есть дата из прошлого раза (без неё текст из кэша не взять — тогда честно открываем раздел).
+    prev и cache — с диска (_sections.json, _threads.json): считаем сломанными, любой сбой — None."""
+    sig = NODE_SIG.get(url, "")
+    if not sig or not isinstance(prev, dict) or prev.get("sig") != sig or not isinstance(prev.get("threads"), list):
+        return None
+    threads = []
+    for it in prev["threads"]:
+        if not (isinstance(it, list) and len(it) == 2 and all(isinstance(x, str) and x for x in it)):
+            return None
+        rec = cache.get(it[0])
+        if not isinstance(rec, dict) or not isinstance(rec.get("t"), str) or not rec["t"]:
+            return None
+        threads.append((it[0], it[1]))
+    try:
+        age = (datetime.now() - datetime.strptime(str(prev.get("ok"))[:19], "%Y-%m-%dT%H:%M:%S")).total_seconds() / 86400
+    except (TypeError, ValueError):
+        age = float("inf")
+    return threads, age
 
 
 def discover_charter_sections(page, cat_id: int) -> list[str]:
@@ -662,6 +777,7 @@ def discover_charter_sections(page, cat_id: int) -> list[str]:
                 empty += 1      # на главной видно, что тем нет — открывать незачем
                 continue
             urls.append(urljoin(FORUM + "/", m.group(1) + "/"))
+            NODE_SIG[urls[-1]] = _node_sig(a)     # для «раздел не менялся — не открываем» (run)
         log(f"Разделов ведомств найдено: {len(urls)}"
             + (f" (ещё {empty} пустых пропущено)" if empty else ""))
         return urls
@@ -894,7 +1010,10 @@ def save_results(out_dir: str, results: list, keep_missing: bool = False) -> int
         changes = {
             "date": datetime.now().isoformat(timespec="minutes"),
             "added": sorted(set(new_docs) - set(old_docs)),
-            "removed": sorted(set(old_docs) - set(new_docs)),
+            # Неполная загрузка: недокачанные документы остались файлами (выше), на форуме они есть —
+            # это не «удалено». 27–29.11.2026 после каждой придержки форума во вкладке «Изменения
+            # законов» уставы ведомств, до которых бот не дошёл, числились удалёнными (Денвер — 4).
+            "removed": [] if keep_missing else sorted(set(old_docs) - set(new_docs)),
             "changed": sorted(k for k in set(new_docs) & set(old_docs) if new_docs[k] != old_docs[k]),
         }
         details = []
@@ -928,6 +1047,9 @@ def run(sections: list[str], out_dir: str, only_author: bool, charters: list[str
     # каждый запуск начинаем со спокойного темпа; бот (вход из окружения) — ещё медленнее:
     # он качает все штаты подряд, и при 2,5 с форум начинал его придерживать уже на 2-м штате
     reset_pace(BOT_GAP if os.environ.get("OTUS_FORUM_LOGIN") else MIN_GAP)
+    _FIRST_PAGE.clear()          # страницы, даты тем и подписи разделов — только этого запуска
+    NODE_SIG.clear()
+    THREAD_TIME.clear()
     with sync_playwright() as p:
         context = open_browser(p)
         page = context.pages[0] if context.pages else context.new_page()
@@ -984,6 +1106,11 @@ def run(sections: list[str], out_dir: str, only_author: bool, charters: list[str
                 stopped = True
                 break
             except Exception as e:
+                if _bot_blocked(e):      # бот: форум замолчал посреди законов — дальше только стучаться
+                    log(f"    ошибка: {str(e).splitlines()[0][:200]}")
+                    log("Форум перестал отвечать — загрузка остановлена, старая база осталась на месте.")
+                    stopped = True
+                    break
                 log(f"    ошибка: {e}")
         if stopped:
             context.close()
@@ -1020,6 +1147,7 @@ def run(sections: list[str], out_dir: str, only_author: bool, charters: list[str
             except Exception as e:
                 log(f"  серверные правила: раздел не прочитался ({str(e).splitlines()[0][:160]})")
                 partial = True
+                held = held or _bot_blocked(e)
             if srt:
                 log(f"Дополнительные серверные правила: тем {len(srt)}")
             for url, t in srt:
@@ -1041,6 +1169,7 @@ def run(sections: list[str], out_dir: str, only_author: bool, charters: list[str
                 except Exception as e:
                     log(f"    ошибка: {str(e).splitlines()[0][:200]}")
                     partial = True
+                    held = held or _bot_blocked(e)
 
         def reopen(why="браузер закрылся"):
             """Браузер/вкладка закрылись (или вкладка зависла) посреди загрузки — открываем
@@ -1065,28 +1194,63 @@ def run(sections: list[str], out_dir: str, only_author: bool, charters: list[str
 
         sec_state = _load_sections(out_dir)
         charter_sections = _order_sections(charter_sections, sec_state)
-        if charter_sections and os.environ.get("OTUS_FORUM_LOGIN"):
+        # Разделы, где по главной форума ничего не менялось (NODE_SIG), не открываем — их уставы берём
+        # из прошлого раза. Раз в RECHECK_DAYS раздел всё равно открываем (подпись не видит правку
+        # первого сообщения темы), но не больше MAX_RECHECK за запуск.
+        same, recheck = {}, []
+        for cs in charter_sections:
+            got = _same_section(cs, sec_state.get(cs), cache)
+            if got is None:
+                continue
+            if got[1] >= RECHECK_DAYS and len(recheck) < MAX_RECHECK:
+                recheck.append(cs)
+            else:
+                same[cs] = got[0]
+        to_open = [cs for cs in charter_sections if cs not in same and cs not in recheck]
+        # первыми — разделы, где подпись поменялась (там и есть новое), давно не открывавшиеся — последними
+        changed = [cs for cs in to_open if (sec_state.get(cs) or {}).get("sig")
+                   and (sec_state.get(cs) or {}).get("sig") != NODE_SIG.get(cs, "")]
+        to_open = changed + [cs for cs in to_open if cs not in changed] + recheck
+        later = []
+        if os.environ.get("OTUS_FORUM_LOGIN") and BOT_MAX_SECTIONS and len(to_open) > BOT_MAX_SECTIONS:
+            # Бот: не больше BOT_MAX_SECTIONS разделов за запуск, остальные — в следующий раз (их уставы
+            # остаются прошлыми файлами). Без предела первый же запуск после выкладки открыл бы все ~20.
+            to_open, later = to_open[:BOT_MAX_SECTIONS], to_open[BOT_MAX_SECTIONS:]
+            partial = True
+        if same:
+            log(f"Разделов ведомств без изменений (не открывал): {len(same)} из {len(charter_sections)}")
+        if later:
+            log(f"Разделов ведомств отложено до следующего раза: {len(later)}")
+        if to_open and os.environ.get("OTUS_FORUM_LOGIN"):
             # бот: после законов даём форуму передышку, уставы — отдельной «порцией»
             log(f"  передышка перед уставами: {SILENT_WAIT} с")
             time.sleep(SILENT_WAIT)
         silent = 0          # сколько разделов подряд форум не ответил (таймаут)
-        for cs in charter_sections:
+        # сначала неизменившиеся (без запросов к форуму) — их уставы попадут в базу, даже если форум
+        # придержит на открываемых
+        for cs in [c for c in charter_sections if c in same] + to_open:
             if held:
                 break
             ct = []
-            for attempt in range(2):
+            if cs in same:
+                ct = same[cs]
+                for u, _t in ct:
+                    THREAD_TIME[u] = cache[u]["t"]   # тема не менялась — _cached_text отдаст прошлый текст
+            for attempt in range(0 if cs in same else 2):
                 try:
                     ct = collect_charter_threads(page, cs)
                     silent = 0
-                    sec_state[cs] = {"ok": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), "fail": 0}
+                    sec_state[cs] = {"ok": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), "fail": 0,
+                                     "sig": NODE_SIG.get(cs, ""), "threads": [[u, t] for u, t in ct]}
                     break
                 except Throttled:
                     held = True
                     break
                 except Exception as e:
                     msg = str(e).lower()
-                    if _cut_off(e):
-                        log(f"  форум оборвал соединение — останавливаю уставы: {str(e).splitlines()[0][:160]}")
+                    if _cut_off(e) or _bot_blocked(e):
+                        log(f"  форум оборвал соединение или молчит — останавливаю уставы: "
+                            f"{str(e).splitlines()[0][:160]}")
                         partial = held = True
                         break
                     if attempt == 0 and "closed" in msg:
@@ -1139,7 +1303,7 @@ def run(sections: list[str], out_dir: str, only_author: bool, charters: list[str
                 except Exception as e:
                     log(f"    ошибка: {str(e).splitlines()[0][:200]}")
                     partial = True
-                    if _cut_off(e):
+                    if _cut_off(e) or _bot_blocked(e):
                         # форум оборвал соединение — дальше только продлевать блок: стоп,
                         # скачанное сохраняем, остальное доберём в следующий раз
                         held = True

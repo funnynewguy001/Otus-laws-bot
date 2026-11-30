@@ -13,8 +13,13 @@
 
 Защита:
   • штат не скачался → в index остаётся прошлая запись, старый архив на GitHub не трогаем;
-  • форум придерживает (код 7) → запуск заканчивается, база уходит в конец очереди (index["tried"]);
-    запуски каждый час по 1–2 базы с медленным темпом (OTUS_BOT_GAP) — «не долбить» (владелец);
+  • форум придерживает (код 7 или «придержал» на уставах) → запуск заканчивается, база уходит в конец
+    очереди (index["tried"]), и HOLD_H часов бот на форум не ходит вовсе (laws_out/forum_hold.json):
+    с 27.11.2026 после придержки форум закрывает адрес сервера ровно на 12 часов, и каждый час бот
+    впустую ждал по 2,5 минуты на двух штатах;
+  • форум не отвечает с первой страницы (адрес закрыт) → стоп до следующего запуска, второй штат не трогаем,
+    штат в конец очереди не уходит (он ни при чём);
+  • запуски каждый час по 1–2 базы с медленным темпом (OTUS_BOT_GAP) — «не долбить» (владелец);
   • главные базы (PRIORITY: Орландо, правила) — первыми, если их не проверяли 6+ часов;
   • между штатами пауза — не долбим форум.
 
@@ -40,8 +45,14 @@ REPO = os.environ.get("OTUS_LAWS_REPO", "funnynewguy001/Otus-SKDA")
 TAG = "laws"
 OUT = os.path.join(ROOT, "laws_out")
 GAP_SEC = 300         # 5 мин между штатами: неизменённые темы не качаются, запросов мало
-HELD_GAP_SEC = 1800   # форум всё же придержал прошлый штат — ждём 30 минут
 THROTTLED = 7         # код update_laws: форум придерживает запросы
+# После придержки форума — столько часов не ходим на форум (с 27.11.2026 адрес закрывается ровно на 12 ч:
+# придержка 03:09 → снова пускает 15:08, 15:14 → 03:11, 03:20 → ~15:15, 16:08 → 04:10, 04:18 → ~16:20).
+HOLD_FILE = os.path.join(OUT, "forum_hold.json")
+try:
+    HOLD_H = max(0.0, float(os.environ.get("OTUS_BOT_HOLD_H") or 12))
+except ValueError:
+    HOLD_H = 12.0
 # Главные базы — в начале запуска, пока форум «свежий» (владелец 24.11.2026: «главный штат
 # для скачивания — Орландо»). Раньше первыми шли 6 ни разу не скачанных штатов: каждую ночь они
 # падали первыми, Орландо не обновлялся с 20.11, правила проекта — с 19.11. Переопределяется
@@ -136,17 +147,53 @@ def fetch(args: list[str]) -> tuple[int, bool, bool]:
                 print(f"  {sid}: прошлая база с GitHub на месте — дополняю с форума")
         except Exception as e:
             print(f"  прошлую базу взять не вышло ({type(e).__name__}) — качаю с нуля")
-    held = down = False
+    held = down = answered = False
     pr = subprocess.Popen([sys.executable, "-u", os.path.join(ROOT, "update_laws.py"), *args], cwd=ROOT,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                           encoding="utf-8", errors="replace")
     for line in pr.stdout:
         print(line, end="", flush=True)
+        if "Найдено тем" in line or "вход выполнен" in line:
+            answered = True           # форум отдал страницы — дальнейшие сбои уже не «закрыт с порога»
         if "придержал" in line:
             held = True
         if "ERR_CONNECTION" in line or "ERR_TIMED_OUT" in line or "ERR_NAME_NOT_RESOLVED" in line:
             down = True               # форум не открывается вовсе (блок по адресу / лежит)
+        # 27–29.11.2026: при закрытом адресе Chromium не успевает сказать ERR_CONNECTION_* — первая же
+        # страница падает «Page.goto: Timeout 45000ms exceeded». Раньше это считалось сбоем штата:
+        # бот ставил штат в конец очереди и через 5 минут так же ждал на втором.
+        if not answered and "Timeout" in line and "exceeded" in line:
+            down = True
     return pr.wait(), held, down
+
+
+def hold_left() -> tuple[float, str]:
+    """(сколько часов ещё не ходить на форум, с какого времени) после придержки; файла нет/кривой — (0, "").
+    Время из будущего (часы сбились, файл подменён) — не ждём: иначе бот замолчал бы надолго."""
+    try:
+        with open(HOLD_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        since = d.get("since") if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return 0.0, ""
+    if not isinstance(since, str):
+        return 0.0, ""
+    h = hours_since(since)
+    if h < 0 or h == float("inf"):
+        return 0.0, ""
+    return max(0.0, HOLD_H - h), since
+
+
+def set_hold(job: str) -> None:
+    """Форум придержал — запомнить время: следующие HOLD_H часов запуски на форум не ходят."""
+    try:
+        os.makedirs(OUT, exist_ok=True)
+        tmp = HOLD_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"since": now(), "job": job}, f, ensure_ascii=False)
+        os.replace(tmp, HOLD_FILE)
+    except OSError as e:
+        print(f"  время придержки не записано ({type(e).__name__}) — следующий запуск попробует форум")
 
 
 def last_touch(job: str, index: dict) -> str:
@@ -184,6 +231,12 @@ def main() -> int:
 
     ids = [s[0] for s in servers.SERVERS]
     jobs = ["rules"] + ids
+    left, since = hold_left()
+    if left > 0 and not a.only:
+        # Ручной запуск (--only) пускаем: его запускают нарочно. По расписанию — ни одного запроса к форуму.
+        print(f"Форум придержал бота в {since} и закрыл адрес — жду ещё ~{left:.1f} ч, этот запуск пропускаю.",
+              flush=True)
+        return 0
     index = old_index()
     if a.only:
         if a.only not in jobs:
@@ -230,27 +283,27 @@ def main() -> int:
         index["tried"][job] = now()
         publish(None)
 
-    held_last = False
-    stopped_gently = False
+    stopped_gently = down_stop = False
     for i, job in enumerate(jobs):
         if i:
-            # форум придержал прошлый штат — пережидаем дольше, чтобы не закрепить блокировку
-            time.sleep(HELD_GAP_SEC if held_last else GAP_SEC)
+            time.sleep(GAP_SEC)
         print(f"===== {job} =====", flush=True)
         rc, held_last, down = fetch(["--rules"] if job == "rules" else ["--server", job])
         if down and rc != 0:
-            # Форум не отвечает совсем (блок по адресу после частых запусков).
-            # Стучаться в каждый следующий штат — только продлевать блок: стоп до следующего запуска.
-            print("Форум не открывается — останавливаюсь, попробую в следующий запуск.", flush=True)
-            mark_tried(job)
-            stopped_gently = True
+            # Форум не отвечает совсем (адрес закрыт после придержки или форум лежит). Штат ни при чём —
+            # в конец очереди его не ставим и index.json зря не перевыкладываем. Стучаться в следующий
+            # штат — только продлевать блок: стоп до следующего запуска.
+            print("Форум не открывается (адрес закрыт или форум лежит) — останавливаюсь, "
+                  "попробую в следующий запуск.", flush=True)
+            stopped_gently = down_stop = True
             break
         if rc == THROTTLED or (held_last and rc != 0):
-            # Форум придержал. Запуски теперь каждый час по 1–2 базы («не долбить, делать прям
-            # медленно» — владелец 24.11.2026), поэтому не пережидаем внутри запуска, а сразу
-            # заканчиваем: следующий запуск через час, с другого адреса GitHub. База — в конец очереди.
-            print(f"{job}: форум придержал — заканчиваю, продолжу в следующий запуск", flush=True)
+            # Форум придержал. Запуски каждый час по 1–2 базы («не долбить, делать прям медленно» —
+            # владелец 24.11.2026), поэтому не пережидаем внутри запуска, а сразу заканчиваем.
+            # База — в конец очереди; адрес теперь закрыт на ~12 часов — до тех пор не ходим (HOLD_H).
+            print(f"{job}: форум придержал — заканчиваю, следующая попытка через {HOLD_H:g} ч", flush=True)
             mark_tried(job)
+            set_hold(job)
             stopped_gently = True
             break
         if rc != 0:
@@ -265,20 +318,29 @@ def main() -> int:
             z = _zip(f"laws-{job}.zip", [f"laws/{job}", f"data/codex/{job}.json"])
         if not z:
             print(f"{job}: пусто — не выкладываю")
-            continue
-        rec = {"file": os.path.basename(z), "sha256": sha256(z), "size": os.path.getsize(z), "date": now()}
-        if job == "rules":
-            index["rules"] = rec
         else:
-            index["states"][job] = rec
-        print(f"{job}: {rec['size'] // 1024} КБ готово", flush=True)
-        if publish(z):
-            produced.append(z)
+            rec = {"file": os.path.basename(z), "sha256": sha256(z), "size": os.path.getsize(z), "date": now()}
+            if job == "rules":
+                index["rules"] = rec
+            else:
+                index["states"][job] = rec
+            print(f"{job}: {rec['size'] // 1024} КБ готово", flush=True)
+            if publish(z):
+                produced.append(z)
+        if held_last:
+            # Законы штата выложены, но на уставах форум придержал: адрес сейчас закроют на ~12 часов.
+            # Раньше бот ждал 30 минут и шёл на следующий штат — и каждый раз упирался в закрытый адрес.
+            print(f"{job}: форум придержал на уставах — следующий штат через {HOLD_H:g} ч", flush=True)
+            set_hold(job)
+            stopped_gently = True
+            break
 
     if not produced:
-        # Остановились сами (форум придержал) — это не сбой: следующий запуск через час. Красным
-        # помечаем только запуск, где ничего не вышло без такой причины.
-        print("Ничего не выложено." + (" Форум придержал — следующий запуск продолжит." if stopped_gently else ""))
+        # Остановились сами (форум придержал / адрес закрыт) — это не сбой: следующий запуск продолжит.
+        # Красным помечаем только запуск, где ничего не вышло без такой причины.
+        why = (" Форум не отвечает серверу — следующий запуск попробует снова." if down_stop else
+               " Форум придержал — следующий запуск продолжит." if stopped_gently else "")
+        print("Ничего не выложено." + why)
         return 0 if stopped_gently else 1
     print(f"Выложено за запуск: {len(produced)} архивов в {REPO} / {TAG}")
     return 0
