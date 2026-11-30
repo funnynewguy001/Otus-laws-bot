@@ -41,7 +41,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 import servers  # noqa: E402
 
-REPO = os.environ.get("OTUS_LAWS_REPO", "rickdiculous-dev/Otus-SKDA")
+REPO = os.environ.get("OTUS_LAWS_REPO", "funnynewguy001/Otus-SKDA")
 TAG = "laws"
 OUT = os.path.join(ROOT, "laws_out")
 GAP_SEC = 300         # 5 мин между штатами: неизменённые темы не качаются, запросов мало
