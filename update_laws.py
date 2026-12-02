@@ -92,9 +92,13 @@ def log(msg: str):
 
 
 def safe_name(title: str) -> str:
-    title = re.sub(r"[\\/:*?\"<>|]+", " ", title)
-    title = re.sub(r"\s+", " ", title).strip()
-    return title[:90] or "без названия"
+    """Имя файла из названия темы форума. Название — чужие данные: управляющие символы (\\x00 — open падает) убираем,
+    длину режем по БАЙТАМ (ревью безопасности 02.12.2026: 90 эмодзи = 374 байта > 255 у Linux — запись базы штата
+    падала целиком, и тема с таким названием останавливала обновление законов)."""
+    title = re.sub(r"[\\/:*?\"<>|\x00-\x1f\x7f]+", " ", str(title or ""))
+    title = re.sub(r"\s+", " ", title).strip()[:90]
+    title = title.encode("utf-8")[:150].decode("utf-8", errors="ignore").strip()   # + «forum_», «.txt.new» < 255
+    return title or "без названия"
 
 
 # ---------- браузер ----------
