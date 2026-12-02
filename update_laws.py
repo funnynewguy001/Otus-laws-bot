@@ -642,6 +642,18 @@ CHARTER_DEAD_RE = re.compile(r"устарел|недейств|не\s*актуа
 # форум переставал пускать. Это не устав ведомства — не открываем вовсе.
 CHARTER_TRAP_RE = re.compile(r"финансов\w*\s+провер", re.IGNORECASE)
 CHARTER_TRAP_IDS = {"3611761"}
+# Регламенты подачи документов (владелец 02.12.2026: «автоматическое обновление в базе регламентов, чтобы они
+# подтягивались самостоятельно с форума… актуальные шаблоны для составления документов»). Разделы судов,
+# юстиции и прокуратуры раньше пропускались целиком («суд» в CHARTER_SKIP — там иски и приговоры). Теперь
+# открываем их, но берём ТОЛЬКО темы-регламенты: формы, шаблоны, порядок подачи, пошлины, реквизиты.
+# Конкретные дела («Исковое заявление № DC-205», «Обращение … №789») — не открываем: лишние запросы к форуму.
+FILING_SECTION_RE = re.compile(r"судеб|\bсуд|юстиц|прокур|генеральн\w*\s+прокур|attorney|justice", re.IGNORECASE)
+FILING_SECTION_SKIP_RE = re.compile(r"рассмотрен|архив|отказан|отклон|принят|закрыт", re.IGNORECASE)
+FILING_TITLE_RE = re.compile(r"регламент|форм[аыу]\b|форма\s+подач|шаблон|образ[еец]|порядок\s+(?:подач|составлен|"
+                             r"обращ)|правил\w*\s+(?:подач|составлен|оформлен)|пошлин|реквизит|кодекс\s+о\s+судебн|"
+                             r"инструкц\w*\s+(?:по\s+)?подач", re.IGNORECASE)
+FILING_CASE_RE = re.compile(r"№\s*[A-Za-zА-Яа-я]{0,4}[-\s]?\d|\bDC\s*-\s*\d|\bAC\s*-\s*\d|\bSC\s*-\s*\d", re.IGNORECASE)
+FILING_SECTIONS: set = set()        # разделы судов/юстиции/прокуратуры этого запуска (collect_charter_threads)
 
 
 def _cut_off(e) -> bool:
@@ -771,13 +783,16 @@ def discover_charter_sections(page, cat_id: int) -> list[str]:
             # text_content, а не inner_text: у скрытых ссылок inner_text пуст,
             # и раздел с жалобами прошёл бы фильтр
             name = (a.text_content() or "").strip()
-            if CHARTER_SKIP_RE.search(name):
+            filing = bool(FILING_SECTION_RE.search(name)) and not FILING_SECTION_SKIP_RE.search(name)
+            if CHARTER_SKIP_RE.search(name) and not filing:
                 continue
             if _node_threads(a) == 0:
                 empty += 1      # на главной видно, что тем нет — открывать незачем
                 continue
             urls.append(urljoin(FORUM + "/", m.group(1) + "/"))
             NODE_SIG[urls[-1]] = _node_sig(a)     # для «раздел не менялся — не открываем» (run)
+            if filing:
+                FILING_SECTIONS.add(urls[-1])     # в нём берём только регламенты подачи (collect_charter_threads)
         log(f"Разделов ведомств найдено: {len(urls)}"
             + (f" (ещё {empty} пустых пропущено)" if empty else ""))
         return urls
@@ -849,13 +864,20 @@ def collect_charter_threads(page, section_url) -> list[tuple[str, str]]:
     if not reached(page, section_url):
         log(f"  уставы: раздел {section_url} не открылся")
         return []
+    filing = section_url in FILING_SECTIONS
     for a in page.query_selector_all("div.structItem-title a"):
         href = a.get_attribute("href") or ""
         text = (a.inner_text() or "").strip()
         m = re.search(r"(/threads/[^/?#]*\.(\d+))", href)
         if not m or m.group(2) in seen:
             continue
-        if not CHARTER_TITLE_RE.search(text) or CHARTER_DEAD_RE.search(text):
+        if filing:
+            # суд/юстиция/прокуратура: регламенты подачи и уставы (юстиция и раньше была разделом уставов),
+            # не дела — их здесь сотни, пропускаем молча
+            if (not (FILING_TITLE_RE.search(text) or CHARTER_TITLE_RE.search(text)) or FILING_CASE_RE.search(text)
+                    or CHARTER_DEAD_RE.search(text)):
+                continue
+        elif not CHARTER_TITLE_RE.search(text) or CHARTER_DEAD_RE.search(text):
             # в журнал — чтобы было видно, какие документы ведомств не попадают в базу
             # (владелец, 20.11.2026: «раньше было 80, сейчас 47 — почему не все»)
             why = "устарел" if CHARTER_DEAD_RE.search(text) else "не устав по названию"
