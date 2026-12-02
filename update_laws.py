@@ -648,12 +648,47 @@ CHARTER_TRAP_IDS = {"3611761"}
 # открываем их, но берём ТОЛЬКО темы-регламенты: формы, шаблоны, порядок подачи, пошлины, реквизиты.
 # Конкретные дела («Исковое заявление № DC-205», «Обращение … №789») — не открываем: лишние запросы к форуму.
 FILING_SECTION_RE = re.compile(r"судеб|\bсуд|юстиц|прокур|генеральн\w*\s+прокур|attorney|justice", re.IGNORECASE)
-FILING_SECTION_SKIP_RE = re.compile(r"рассмотрен|архив|отказан|отклон|принят|закрыт", re.IGNORECASE)
+# Ревью 02.12.2026: прежний короткий список пускал потоки дел («Судебные иски», «Реестр ордеров», «Приговоры»,
+# «Розыск», «Заявления в суд») — у них подпись на главной меняется каждую ночь, и бот открывал бы их каждый
+# запуск. «Жалобы в прокуратуру» оставляем: закреплённый регламент обращений ОГП часто лежит именно там, а
+# частоту открытия разделов регламентов ограничивает FILING_RECHECK_DAYS (не подпись).
+FILING_SECTION_SKIP_RE = re.compile(r"рассмотрен|архив|отказан|отклон|принят|закрыт|ордер|розыск|тюрьм|журнал|"
+                                    r"отч[её]т|объявлен|мероприяти|ваканси|набор|анкет|приговор|\bиск|заявлени|"
+                                    r"медиа|заседани|дел[ао]\b|реестр|приказ|\bакт[ыа]?\b|решени|постановлени|"
+                                    r"делопроизводств", re.IGNORECASE)
+FILING_RECHECK_DAYS = 3     # раздел регламентов открываем не чаще раза в столько дней (регламенты меняются редко)
 # «формуляр» — так формы называет New York («действующие формуляры судебной канцелярии», 02.12.2026)
-FILING_TITLE_RE = re.compile(r"регламент|форм[аыу]\b|формуляр|форма\s+подач|шаблон|образ[еец]|порядок\s+(?:подач|составлен|"
-                             r"обращ)|правил\w*\s+(?:подач|составлен|оформлен)|пошлин|реквизит|кодекс\s+о\s+судебн|"
-                             r"инструкц\w*\s+(?:по\s+)?подач", re.IGNORECASE)
-FILING_CASE_RE = re.compile(r"№\s*[A-Za-zА-Яа-я]{0,4}[-\s]?\d|\bDC\s*-\s*\d|\bAC\s*-\s*\d|\bSC\s*-\s*\d", re.IGNORECASE)
+# Проверка на настоящих названиях тем 6 штатов (02.12.2026): узкий фильтр пропускал «Правила судебного
+# производства» (Chicago), «Инструкция по составлению и подаче документации в Суд», «Система обращений в
+# прокуратуру», «Информация по поводу подачи апелляционных жалоб» (Atlanta) — отсюда «подач», «инструкц»,
+# «систем… обращени», «правила … производства/обращения», «канцеляри».
+# Ревью 02.12.2026: «форм»/«образ» — только целым словом («Униформа», «Реформа», «в образе» — не формы), + «бланк».
+FILING_TITLE_RE = re.compile(r"регламент|\bформ[аыу]\b|формуляр|шаблон|\bобраз(?:ец|цы|цов|ца)\b|\bбланк|"
+                             r"порядок\s+(?:подач|составлен|обращ)|"
+                             r"правил\w*\s+(?:\w+\s+){0,2}(?:подач|составлен|оформлен|производств|обращени)|"
+                             # «подача» — только как правило («Информация по поводу подачи апелляционных жалоб»),
+                             # не «Подача иска Иванов vs Петров» (перепроверка ревью 02.12.2026)
+                             r"(?:информац|порядок|правил|инструкц|требовани|памятк)\w*\s+(?:\w+\s+){0,3}подач|"
+                             r"пошлин|реквизит|кодекс\s+о\s+судебн|инструкц|систем\w*\s+обращени|канцеляри",
+                             re.IGNORECASE)
+# Дело — это код суда с номером (DC-205, AC 12, SC–5, любые дефисы) или «№ число» после слов дела
+# (иск/заявление/обращение/жалоба/дело/приговор/решение/постановление/определение). «Форма №1», «Устав ОГП № 2»,
+# «Образец №3» — не дела (ревью 02.12.2026: прежний «любой №» отсекал их).
+FILING_CASE_RE = re.compile(r"\b(?:DC|AC|SC|CR)\s*[-‐‑–—]?\s*\d|"
+                            r"(?:иск|заявлени|обращени|жалоб|дел[оау]\b|приговор|решени|постановлени|определени)"
+                            r"\w*\s+(?:[^№\s]+\s+){0,4}№\s*\d", re.IGNORECASE)
+_FILING_CODE_RE = re.compile(r"\b(?:DC|AC|SC|CR)\s*[-‐‑–—]?\s*\d", re.IGNORECASE)
+_FILING_TEMPLATE_RE = re.compile(r"\bобраз(?:ец|цы|цов|ца)\b|шаблон|\bформ[аыу]\b|формуляр|\bбланк", re.IGNORECASE)
+
+
+def filing_case(title: str) -> bool:
+    """Тема — конкретное дело (не открываем): код суда с номером — всегда; «№ число» после слов дела — если это
+    не образец/шаблон/форма («Образец искового заявления №3» — номер образца, не дела)."""
+    if _FILING_CODE_RE.search(title):
+        return True
+    return bool(FILING_CASE_RE.search(title)) and not _FILING_TEMPLATE_RE.search(title)
+
+
 FILING_SECTIONS: set = set()        # разделы судов/юстиции/прокуратуры этого запуска (collect_charter_threads)
 
 
@@ -875,8 +910,10 @@ def collect_charter_threads(page, section_url) -> list[tuple[str, str]]:
         if filing:
             # суд/юстиция/прокуратура: регламенты подачи и уставы (юстиция и раньше была разделом уставов),
             # не дела — их здесь сотни, пропускаем молча
-            if (not (FILING_TITLE_RE.search(text) or CHARTER_TITLE_RE.search(text)) or FILING_CASE_RE.search(text)
-                    or CHARTER_DEAD_RE.search(text)):
+            if not (FILING_TITLE_RE.search(text) or CHARTER_TITLE_RE.search(text)) or CHARTER_DEAD_RE.search(text):
+                continue
+            if filing_case(text):
+                log(f"    (пропуск: дело, не регламент: {text[:100]})")   # видно в журнале, если отсечётся лишнее
                 continue
         elif not CHARTER_TITLE_RE.search(text) or CHARTER_DEAD_RE.search(text):
             # в журнал — чтобы было видно, какие документы ведомств не попадают в базу
@@ -1086,6 +1123,7 @@ def run(sections: list[str], out_dir: str, only_author: bool, charters: list[str
     _FIRST_PAGE.clear()          # страницы, даты тем и подписи разделов — только этого запуска
     NODE_SIG.clear()
     THREAD_TIME.clear()
+    FILING_SECTIONS.clear()
     with sync_playwright() as p:
         context = open_browser(p)
         page = context.pages[0] if context.pages else context.new_page()
@@ -1230,6 +1268,19 @@ def run(sections: list[str], out_dir: str, only_author: bool, charters: list[str
 
         sec_state = _load_sections(out_dir)
         charter_sections = _order_sections(charter_sections, sec_state)
+        # Разделы регламентов (суд/юстиция/прокуратура): подпись на главной меняется от каждой новой жалобы или
+        # иска — по ней бот открывал бы их каждую ночь. Регламенты меняются редко: считаем такой раздел
+        # неизменившимся, пока с прошлой удачной проверки не прошло FILING_RECHECK_DAYS дней.
+        real_sig = dict(NODE_SIG)            # настоящие подписи — их и записываем, когда раздел всё же открыт
+        for cs in charter_sections:
+            st = sec_state.get(cs) or {}
+            if cs in FILING_SECTIONS and st.get("sig") and st.get("ok"):
+                try:
+                    age = (datetime.now() - datetime.strptime(st["ok"][:19], "%Y-%m-%dT%H:%M:%S")).days
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= age < FILING_RECHECK_DAYS:   # дата из будущего (часы ушли назад) — не верим, открываем
+                    NODE_SIG[cs] = st["sig"]
         # Разделы, где по главной форума ничего не менялось (NODE_SIG), не открываем — их уставы берём
         # из прошлого раза. Раз в RECHECK_DAYS раздел всё равно открываем (подпись не видит правку
         # первого сообщения темы), но не больше MAX_RECHECK за запуск.
@@ -1277,7 +1328,8 @@ def run(sections: list[str], out_dir: str, only_author: bool, charters: list[str
                     ct = collect_charter_threads(page, cs)
                     silent = 0
                     sec_state[cs] = {"ok": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), "fail": 0,
-                                     "sig": NODE_SIG.get(cs, ""), "threads": [[u, t] for u, t in ct]}
+                                     "sig": real_sig.get(cs, NODE_SIG.get(cs, "")),
+                                     "threads": [[u, t] for u, t in ct]}
                     break
                 except Throttled:
                     held = True
